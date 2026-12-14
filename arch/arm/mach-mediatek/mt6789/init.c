@@ -111,7 +111,6 @@
 #define MD_CHK_OFF_DSP_SIZE		0xbc
 #define MD_CHK_OFF_REGION_NUM		0xc0
 #define MD_CHK_OFF_REGIONS		0xc4
-#define MD_CHK_OFF_PADDINGS		0x11c
 #define MD_CHK_OFF_DRDI_OFFSET		0x16c
 #define MD_CHK_OFF_DRDI_SIZE		0x170
 #define MD_CHK_OFF_DRDI_RT_OFFSET	0x174
@@ -120,7 +119,6 @@
 #define MD_CHK_OFF_DRDI_VERSION		0x190
 #define MD_DRDI_VERSION_V3		3U
 #define MD_CHK_MPU_REGIONS		4
-#define MD_CHK_MAX_PADDINGS		8
 #define MD_C_SMEM_USIP_SIZE		0x60000U
 
 #define CCCI_BL_BANK0_REMAP		1
@@ -689,60 +687,32 @@ struct md_seg {
 };
 
 /*
- * Exclude md_check_header padding holes so EMI MPU never locks RAM reclaimed
- * by Linux between md_mem_usage blocks.
+ * The parts of [start, end) inside the md_mem_usage blocks LK kept, which
+ * @keep lists sorted and as offsets from the MD base. LK hands only the
+ * larger paddings back to Linux; the small ones it keeps stay inside the
+ * MD regions, so each region needs one or two MPU regions, not one per
+ * padding.
  */
-static int mt6789_md_subtract_paddings(u32 start, u32 end,
-				       const struct md_seg *pads, int pad_cnt,
-				       struct md_seg *out, int max_out)
+static int mt6789_md_region_segs(u32 start, u32 end, const struct md_seg *keep,
+				 int keep_cnt, struct md_seg *out, int max_out)
 {
-	int cnt = 1;
-	int p;
+	int i, cnt = 0;
 
-	if (start >= end || max_out < 1)
-		return 0;
+	for (i = 0; i < keep_cnt; i++) {
+		u32 s = max(start, keep[i].start);
+		u32 e = min(end, keep[i].end);
 
-	out[0].start = start;
-	out[0].end = end;
-
-	for (p = 0; p < pad_cnt; p++) {
-		u32 ps = pads[p].start;
-		u32 pe = pads[p].end;
-		int i = 0;
-
-		while (i < cnt) {
-			u32 s = out[i].start;
-			u32 e = out[i].end;
-
-			if (pe <= s || ps >= e) {
-				i++;
-				continue;
-			}
-
-			if (ps <= s && pe >= e) {
-				memmove(&out[i], &out[i + 1],
-					(cnt - i - 1) * sizeof(*out));
-				cnt--;
-			} else if (ps <= s) {
-				out[i].start = pe;
-				i++;
-			} else if (pe >= e) {
-				out[i].end = ps;
-				i++;
-			} else {
-				out[i].end = ps;
-				if (cnt < max_out) {
-					memmove(&out[i + 2], &out[i + 1],
-						(cnt - i - 1) * sizeof(*out));
-					out[i + 1].start = pe;
-					out[i + 1].end = e;
-					cnt++;
-					i += 2;
-				} else {
-					i++;
-				}
-			}
+		if (s >= e)
+			continue;
+		if (cnt && out[cnt - 1].end == s) {
+			out[cnt - 1].end = e;
+			continue;
 		}
+		if (cnt == max_out)
+			return -ENOSPC;
+		out[cnt].start = s;
+		out[cnt].end = e;
+		cnt++;
 	}
 
 	return cnt;
@@ -776,7 +746,8 @@ static bool mt6789_md_parse_dsp_hdr(const u8 *dsp_va, int load_sz, u32 dsp_sz,
 }
 
 static void mt6789_md_apply_mpu(phys_addr_t md_base, phys_size_t md_span,
-				const u8 *chk_hdr, u32 dsp_off,
+				const u8 *chk_hdr, const struct md_seg *keep,
+				int keep_cnt, u32 dsp_off,
 				u32 dsp_ro_sz, u32 dsp_mem_sz,
 				phys_addr_t c_pa, phys_size_t c_sz,
 				phys_addr_t nc_pa, phys_size_t nc_sz)
@@ -792,30 +763,16 @@ static void mt6789_md_apply_mpu(phys_addr_t md_base, phys_size_t md_span,
 		[2] = { EMIMPU_REGION_MD_RW_RO, EMIMPU_NO_PROT, EMIMPU_RO      },
 		[3] = { EMIMPU_REGION_MD_RW,    EMIMPU_NO_PROT, EMIMPU_NO_PROT },
 	};
-	struct md_seg pads[MD_CHK_MAX_PADDINGS];
 	u8 apc[EMIMPU_DOM_NUM];
-	int pad_cnt = 0;
 	bool pad_region_used = false;
 	u32 region_num, drdi_rt_off, drdi_rt_sz, consys_sz, i;
-
-	for (i = 0; i < MD_CHK_MAX_PADDINGS; i++) {
-		u32 off = mt6789_get_le32(chk_hdr, MD_CHK_OFF_PADDINGS + i * 8);
-		u32 sz = mt6789_get_le32(chk_hdr,
-					 MD_CHK_OFF_PADDINGS + i * 8 + 4);
-
-		if (sz) {
-			pads[pad_cnt].start = off;
-			pads[pad_cnt].end = off + sz;
-			pad_cnt++;
-		}
-	}
 
 	region_num = mt6789_get_le32(chk_hdr, MD_CHK_OFF_REGION_NUM);
 	if (region_num > MD_CHK_MPU_REGIONS)
 		region_num = MD_CHK_MPU_REGIONS;
 
 	for (i = 0; i < region_num; i++) {
-		struct md_seg segs[4];
+		struct md_seg segs[2];
 		u32 off = mt6789_get_le32(chk_hdr, MD_CHK_OFF_REGIONS + i * 8);
 		u32 sz = mt6789_get_le32(chk_hdr,
 					 MD_CHK_OFF_REGIONS + i * 8 + 4);
@@ -824,8 +781,13 @@ static void mt6789_md_apply_mpu(phys_addr_t md_base, phys_size_t md_span,
 		if (!sz)
 			continue;
 
-		nseg = mt6789_md_subtract_paddings(off, off + sz, pads, pad_cnt,
-						   segs, ARRAY_SIZE(segs));
+		nseg = mt6789_md_region_segs(off, off + sz, keep, keep_cnt,
+					     segs, ARRAY_SIZE(segs));
+		if (nseg < 0) {
+			log_warning("CCCI: MD region %u needs too many MPU regions\n",
+				    i);
+			continue;
+		}
 		for (s = 0; s < nseg; s++) {
 			u32 mpu_reg;
 
@@ -980,6 +942,8 @@ static void mt6789_modem_init(struct blk_desc *desc)
 	phys_addr_t c_pa = 0, nc_pa = 0, tag_pa = 0;
 	phys_size_t c_sz = 0, nc_sz = 0, tag_sz = 0, md_span;
 	u8 chk_hdr[MD_CHK_HDR_V6_SIZE];
+	struct md_seg keep[ARRAY_SIZE(md_blocks) + 1];
+	int keep_cnt = 0;
 	__le32 tail_le;
 	u32 tail_sz, dsp_off, dsp_sz, dsp_ro_sz = 0, dsp_mem_sz = 0;
 	u32 drdi_ver, drdi_off, drdi_sz, drdi_rt_off, drdi_rt_sz;
@@ -1107,7 +1071,33 @@ static void mt6789_modem_init(struct blk_desc *desc)
 	    mt6789_md_bank4_remap(c_pa, 4, 4))
 		return;
 
-	mt6789_md_apply_mpu(md_base, md_span, chk_hdr, dsp_off,
+	/*
+	 * MD regions take the blocks LK kept, in address order, without the
+	 * DSP, which has regions of its own.
+	 */
+	for (i = 0; i < md_block_cnt; i++) {
+		u32 s = md_blocks[i].start - md_base;
+		u32 e = s + md_blocks[i].size;
+
+		if (dsp_sz && s < dsp_off + dsp_sz && e > dsp_off) {
+			if (s < dsp_off)
+				keep[keep_cnt++] = (struct md_seg){ s, dsp_off };
+			if (e > dsp_off + dsp_sz)
+				keep[keep_cnt++] = (struct md_seg){ dsp_off + dsp_sz, e };
+		} else {
+			keep[keep_cnt++] = (struct md_seg){ s, e };
+		}
+	}
+	for (i = 1; i < keep_cnt; i++) {
+		struct md_seg t = keep[i];
+		int j = i;
+
+		for (; j > 0 && keep[j - 1].start > t.start; j--)
+			keep[j] = keep[j - 1];
+		keep[j] = t;
+	}
+
+	mt6789_md_apply_mpu(md_base, md_span, chk_hdr, keep, keep_cnt, dsp_off,
 			    dsp_ro_sz, dsp_mem_sz, c_pa, c_sz, nc_pa, nc_sz);
 
 	if (mt6789_ccci_bl_smc(CCCI_BL_LOCK_HW_REMAP, 0, 0, 0))
