@@ -59,9 +59,9 @@
 #define EMIMPU_REGION_MD_RW		14
 #define EMIMPU_REGION_MD_RW_RO		15
 #define EMIMPU_REGION_MD_RO2		16
-#define EMIMPU_REGION_MD_EXTRA		17
 #define EMIMPU_REGION_WIFI_DMA		18
 #define EMIMPU_REGION_MD_PAD		22
+#define EMIMPU_REGION_MD_CONSYS_SMEM	23
 #define EMIMPU_REGION_MD_C_SMEM		24
 #define EMIMPU_REGION_MD_NC_SMEM	25
 #define EMIMPU_REGION_CONNSYS_EMI	27
@@ -102,9 +102,11 @@
 #define MKIMG_HDR_SIZE			0x200U
 #define MKIMG_MAX_ENTRIES		32
 
+#define MD_CHK_HDR_V3_SIZE		0x11cU
 #define MD_CHK_HDR_V6_SIZE		0x200U
 #define MD_CHK_HDR_MAGIC		"CHECK_HEADER"
-#define MD_CHK_OFF_MD_SIZE		0xac
+#define MD_DSP_CHK_OFF_MEM_SIZE		0xac
+#define MD_DSP_CHK_OFF_RO_SIZE		0xb0
 #define MD_CHK_OFF_DSP_OFFSET		0xb8
 #define MD_CHK_OFF_DSP_SIZE		0xbc
 #define MD_CHK_OFF_REGION_NUM		0xc0
@@ -112,8 +114,14 @@
 #define MD_CHK_OFF_PADDINGS		0x11c
 #define MD_CHK_OFF_DRDI_OFFSET		0x16c
 #define MD_CHK_OFF_DRDI_SIZE		0x170
-#define MD_CHK_MAX_REGIONS		8
+#define MD_CHK_OFF_DRDI_RT_OFFSET	0x174
+#define MD_CHK_OFF_DRDI_RT_SIZE		0x178
+#define MD_CHK_OFF_CONSYS_SIZE		0x180
+#define MD_CHK_OFF_DRDI_VERSION		0x190
+#define MD_DRDI_VERSION_V3		3U
+#define MD_CHK_MPU_REGIONS		4
 #define MD_CHK_MAX_PADDINGS		8
+#define MD_C_SMEM_USIP_SIZE		0x60000U
 
 #define CCCI_BL_BANK0_REMAP		1
 #define CCCI_BL_BANK1_REMAP		2
@@ -740,32 +748,55 @@ static int mt6789_md_subtract_paddings(u32 start, u32 end,
 	return cnt;
 }
 
-static void mt6789_md_apply_mpu(phys_addr_t md_base, const u8 *chk_hdr,
-				bool dsp_loaded, bool drdi_loaded,
+static bool mt6789_md_parse_dsp_hdr(const u8 *dsp_va, int load_sz, u32 dsp_sz,
+				    u32 *ro_sz_out, u32 *mem_sz_out)
+{
+	u32 tail_sz, ro_sz, mem_sz;
+	const u8 *hdr;
+
+	if (load_sz < (int)MD_CHK_HDR_V3_SIZE || (load_sz & 3))
+		return false;
+
+	tail_sz = mt6789_get_le32(dsp_va, (size_t)load_sz - 4);
+	if (tail_sz != MD_CHK_HDR_V3_SIZE)
+		return false;
+
+	hdr = dsp_va + load_sz - MD_CHK_HDR_V3_SIZE;
+	if (memcmp(hdr, MD_CHK_HDR_MAGIC, strlen(MD_CHK_HDR_MAGIC)))
+		return false;
+
+	mem_sz = mt6789_get_le32(hdr, MD_DSP_CHK_OFF_MEM_SIZE);
+	ro_sz = mt6789_get_le32(hdr, MD_DSP_CHK_OFF_RO_SIZE);
+	if (!mem_sz || ro_sz > mem_sz || mem_sz > dsp_sz)
+		return false;
+
+	*ro_sz_out = ro_sz;
+	*mem_sz_out = mem_sz;
+	return true;
+}
+
+static void mt6789_md_apply_mpu(phys_addr_t md_base, phys_size_t md_span,
+				const u8 *chk_hdr, u32 dsp_off,
+				u32 dsp_ro_sz, u32 dsp_mem_sz,
 				phys_addr_t c_pa, phys_size_t c_sz,
 				phys_addr_t nc_pa, phys_size_t nc_sz)
 {
+	/* Matches LK apply_md_mpu_region_setting(): idx 1 -> MPU 16, idx 3 -> MPU 14. */
 	static const struct {
 		u32 region;
-		u8 ap_perm;
 		u8 md1_perm;
 		u8 mdhw_perm;
-		bool can_split;
-	} reg_map[MD_CHK_MAX_REGIONS] = {
-		[0] = { EMIMPU_REGION_MD_ROM,    EMIMPU_FORBIDDEN, EMIMPU_RO,        EMIMPU_RO,      true  },
-		[1] = { EMIMPU_REGION_MD_RW,     EMIMPU_FORBIDDEN, EMIMPU_NO_PROT,   EMIMPU_NO_PROT, true  },
-		[2] = { EMIMPU_REGION_MD_RW_RO,  EMIMPU_FORBIDDEN, EMIMPU_NO_PROT,   EMIMPU_RO,      true  },
-		[3] = { EMIMPU_REGION_MD_RO2,    EMIMPU_FORBIDDEN, EMIMPU_RO,        EMIMPU_NO_PROT, true  },
-		[4] = { EMIMPU_REGION_MD_DSP_RO, EMIMPU_FORBIDDEN, EMIMPU_RO,        EMIMPU_RO,      false },
-		[5] = { EMIMPU_REGION_MD_DSP_RW, EMIMPU_FORBIDDEN, EMIMPU_NO_PROT,   EMIMPU_NO_PROT, false },
-		[6] = { EMIMPU_REGION_MD_DRDI,   EMIMPU_FORBIDDEN, EMIMPU_NO_PROT,   EMIMPU_RO,      false },
-		[7] = { EMIMPU_REGION_MD_EXTRA,  EMIMPU_RO,        EMIMPU_FORBIDDEN, EMIMPU_NO_PROT, false },
+	} reg_map[MD_CHK_MPU_REGIONS] = {
+		[0] = { EMIMPU_REGION_MD_ROM,   EMIMPU_RO,      EMIMPU_RO      },
+		[1] = { EMIMPU_REGION_MD_RO2,   EMIMPU_RO,      EMIMPU_NO_PROT },
+		[2] = { EMIMPU_REGION_MD_RW_RO, EMIMPU_NO_PROT, EMIMPU_RO      },
+		[3] = { EMIMPU_REGION_MD_RW,    EMIMPU_NO_PROT, EMIMPU_NO_PROT },
 	};
 	struct md_seg pads[MD_CHK_MAX_PADDINGS];
 	u8 apc[EMIMPU_DOM_NUM];
 	int pad_cnt = 0;
 	bool pad_region_used = false;
-	u32 region_num, i;
+	u32 region_num, drdi_rt_off, drdi_rt_sz, consys_sz, i;
 
 	for (i = 0; i < MD_CHK_MAX_PADDINGS; i++) {
 		u32 off = mt6789_get_le32(chk_hdr, MD_CHK_OFF_PADDINGS + i * 8);
@@ -780,8 +811,8 @@ static void mt6789_md_apply_mpu(phys_addr_t md_base, const u8 *chk_hdr,
 	}
 
 	region_num = mt6789_get_le32(chk_hdr, MD_CHK_OFF_REGION_NUM);
-	if (region_num > MD_CHK_MAX_REGIONS)
-		region_num = MD_CHK_MAX_REGIONS;
+	if (region_num > MD_CHK_MPU_REGIONS)
+		region_num = MD_CHK_MPU_REGIONS;
 
 	for (i = 0; i < region_num; i++) {
 		struct md_seg segs[4];
@@ -792,10 +823,6 @@ static void mt6789_md_apply_mpu(phys_addr_t md_base, const u8 *chk_hdr,
 
 		if (!sz)
 			continue;
-		if ((i == 4 || i == 5) && !dsp_loaded)
-			continue;
-		if (i == 6 && !drdi_loaded)
-			continue;
 
 		nseg = mt6789_md_subtract_paddings(off, off + sz, pads, pad_cnt,
 						   segs, ARRAY_SIZE(segs));
@@ -804,7 +831,7 @@ static void mt6789_md_apply_mpu(phys_addr_t md_base, const u8 *chk_hdr,
 
 			if (s == 0) {
 				mpu_reg = reg_map[i].region;
-			} else if (reg_map[i].can_split && !pad_region_used) {
+			} else if (!pad_region_used) {
 				mpu_reg = EMIMPU_REGION_MD_PAD;
 				pad_region_used = true;
 			} else {
@@ -814,7 +841,6 @@ static void mt6789_md_apply_mpu(phys_addr_t md_base, const u8 *chk_hdr,
 			}
 
 			memset(apc, EMIMPU_FORBIDDEN, sizeof(apc));
-			apc[EMIMPU_DOM_AP] = reg_map[i].ap_perm;
 			apc[EMIMPU_DOM_MD1] = reg_map[i].md1_perm;
 			apc[EMIMPU_DOM_MDHW] = reg_map[i].mdhw_perm;
 
@@ -824,6 +850,36 @@ static void mt6789_md_apply_mpu(phys_addr_t md_base, const u8 *chk_hdr,
 		}
 	}
 
+	if (dsp_ro_sz) {
+		memset(apc, EMIMPU_FORBIDDEN, sizeof(apc));
+		apc[EMIMPU_DOM_MD1] = EMIMPU_RO;
+		apc[EMIMPU_DOM_MDHW] = EMIMPU_RO;
+		mt6789_emimpu_set_region(EMIMPU_REGION_MD_DSP_RO,
+					 md_base + dsp_off,
+					 md_base + dsp_off + dsp_ro_sz, apc);
+	}
+
+	if (dsp_mem_sz > dsp_ro_sz) {
+		memset(apc, EMIMPU_FORBIDDEN, sizeof(apc));
+		apc[EMIMPU_DOM_MD1] = EMIMPU_NO_PROT;
+		apc[EMIMPU_DOM_MDHW] = EMIMPU_NO_PROT;
+		mt6789_emimpu_set_region(EMIMPU_REGION_MD_DSP_RW,
+					 md_base + dsp_off + dsp_ro_sz,
+					 md_base + dsp_off + dsp_mem_sz, apc);
+	}
+
+	drdi_rt_off = mt6789_get_le32(chk_hdr, MD_CHK_OFF_DRDI_RT_OFFSET);
+	drdi_rt_sz = mt6789_get_le32(chk_hdr, MD_CHK_OFF_DRDI_RT_SIZE);
+	if (drdi_rt_sz && (u64)drdi_rt_off + drdi_rt_sz <= md_span) {
+		memset(apc, EMIMPU_FORBIDDEN, sizeof(apc));
+		apc[EMIMPU_DOM_MD1] = EMIMPU_NO_PROT;
+		apc[EMIMPU_DOM_MDHW] = EMIMPU_RO;
+		mt6789_emimpu_set_region(EMIMPU_REGION_MD_DRDI,
+					 md_base + drdi_rt_off,
+					 md_base + drdi_rt_off + drdi_rt_sz,
+					 apc);
+	}
+
 	memset(apc, EMIMPU_FORBIDDEN, sizeof(apc));
 	apc[EMIMPU_DOM_AP] = EMIMPU_NO_PROT;
 	apc[EMIMPU_DOM_MD1] = EMIMPU_NO_PROT;
@@ -831,6 +887,24 @@ static void mt6789_md_apply_mpu(phys_addr_t md_base, const u8 *chk_hdr,
 	apc[EMIMPU_DOM_MD_EXT] = EMIMPU_NO_PROT;
 	mt6789_emimpu_set_region(EMIMPU_REGION_MD_C_SMEM, c_pa, c_pa + c_sz,
 				 apc);
+
+	/* LK c_smem_ref_tbl places CONSYS right before the fixed 384KiB USIP tail. */
+	consys_sz = mt6789_get_le32(chk_hdr, MD_CHK_OFF_CONSYS_SIZE);
+	if (consys_sz && !(consys_sz & 0xffff) &&
+	    c_sz >= (phys_size_t)consys_sz + MD_C_SMEM_USIP_SIZE) {
+		phys_addr_t consys_pa = c_pa + c_sz - MD_C_SMEM_USIP_SIZE - consys_sz;
+
+		if (!(consys_pa & 0xffff)) {
+			memset(apc, EMIMPU_FORBIDDEN, sizeof(apc));
+			apc[EMIMPU_DOM_AP] = EMIMPU_RO;
+			apc[EMIMPU_DOM_MD1] = EMIMPU_NO_PROT;
+			apc[EMIMPU_DOM_CONN] = EMIMPU_NO_PROT;
+			apc[EMIMPU_DOM_MDHW] = EMIMPU_NO_PROT;
+			mt6789_emimpu_set_region(EMIMPU_REGION_MD_CONSYS_SMEM,
+						 consys_pa,
+						 consys_pa + consys_sz, apc);
+		}
+	}
 
 	memset(apc, EMIMPU_FORBIDDEN, sizeof(apc));
 	apc[EMIMPU_DOM_AP] = EMIMPU_NO_PROT;
@@ -907,7 +981,8 @@ static void mt6789_modem_init(struct blk_desc *desc)
 	phys_size_t c_sz = 0, nc_sz = 0, tag_sz = 0, md_span;
 	u8 chk_hdr[MD_CHK_HDR_V6_SIZE];
 	__le32 tail_le;
-	u32 tail_sz, dsp_off, dsp_sz, drdi_off, drdi_sz;
+	u32 tail_sz, dsp_off, dsp_sz, dsp_ro_sz = 0, dsp_mem_sz = 0;
+	u32 drdi_ver, drdi_off, drdi_sz, drdi_rt_off, drdi_rt_sz;
 	bool dsp_loaded = false, drdi_loaded = false;
 	int rsv, node, rom_sz, ret;
 
@@ -982,19 +1057,28 @@ static void mt6789_modem_init(struct blk_desc *desc)
 	dsp_off = mt6789_get_le32(chk_hdr, MD_CHK_OFF_DSP_OFFSET);
 	dsp_sz = mt6789_get_le32(chk_hdr, MD_CHK_OFF_DSP_SIZE);
 	if (dsp_off && dsp_sz && (u64)dsp_off + dsp_sz <= md_span) {
-		ret = mt6789_mkimg_load(desc, &part, "md1dsp",
-					(void *)(uintptr_t)(md_base + dsp_off),
-					dsp_sz);
-		if (ret > 0)
+		u8 *dsp_va = (u8 *)(uintptr_t)(md_base + dsp_off);
+
+		ret = mt6789_mkimg_load(desc, &part, "md1dsp", dsp_va, dsp_sz);
+		if (ret > 0) {
 			dsp_loaded = true;
-		else
+			if (!mt6789_md_parse_dsp_hdr(dsp_va, ret, dsp_sz,
+						     &dsp_ro_sz, &dsp_mem_sz))
+				log_warning("CCCI: invalid md1dsp check header\n");
+		} else {
 			log_warning("CCCI: optional md1dsp not loaded (%d)\n",
 				    ret);
+		}
 	}
 
+	drdi_ver = mt6789_get_le32(chk_hdr, MD_CHK_OFF_DRDI_VERSION);
 	drdi_off = mt6789_get_le32(chk_hdr, MD_CHK_OFF_DRDI_OFFSET);
 	drdi_sz = mt6789_get_le32(chk_hdr, MD_CHK_OFF_DRDI_SIZE);
-	if (drdi_off && drdi_sz && (u64)drdi_off + drdi_sz <= md_span) {
+	drdi_rt_off = mt6789_get_le32(chk_hdr, MD_CHK_OFF_DRDI_RT_OFFSET);
+	drdi_rt_sz = mt6789_get_le32(chk_hdr, MD_CHK_OFF_DRDI_RT_SIZE);
+	if (drdi_ver != MD_DRDI_VERSION_V3 &&
+	    drdi_rt_off && drdi_rt_sz &&
+	    drdi_off && drdi_sz && (u64)drdi_off + drdi_sz <= md_span) {
 		ret = mt6789_mkimg_load(desc, &part, "md1drdi",
 					(void *)(uintptr_t)(md_base + drdi_off),
 					drdi_sz);
@@ -1023,8 +1107,8 @@ static void mt6789_modem_init(struct blk_desc *desc)
 	    mt6789_md_bank4_remap(c_pa, 4, 4))
 		return;
 
-	mt6789_md_apply_mpu(md_base, chk_hdr, dsp_loaded, drdi_loaded,
-			    c_pa, c_sz, nc_pa, nc_sz);
+	mt6789_md_apply_mpu(md_base, md_span, chk_hdr, dsp_off,
+			    dsp_ro_sz, dsp_mem_sz, c_pa, c_sz, nc_pa, nc_sz);
 
 	if (mt6789_ccci_bl_smc(CCCI_BL_LOCK_HW_REMAP, 0, 0, 0))
 		return;
